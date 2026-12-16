@@ -102,6 +102,9 @@ struct RenderArgs {
     /// Tile size in pixels
     #[arg(long, default_value_t = 256)]
     tile: u32,
+    /// Disable the denoiser
+    #[arg(long)]
+    no_denoise: bool,
 }
 
 fn main() {
@@ -228,6 +231,7 @@ fn render_cli(a: RenderArgs) -> Result<()> {
         (None, None) => pt::parse_devices("0", backend)?,
     };
     let rs = &scene.meta.render;
+    let scene_look = rs.look.clone();
     let width = a.width.unwrap_or(rs.width.max(16));
     let height = a.height.unwrap_or(if a.width.is_some() && a.height.is_none() {
         (width as f32 * rs.height as f32 / rs.width.max(1) as f32) as u32
@@ -289,7 +293,8 @@ fn render_cli(a: RenderArgs) -> Result<()> {
     if p.samples_done.load(std::sync::atomic::Ordering::Relaxed) < p.samples_total {
         bail!("render incomplete");
     }
-    pt::save_image(&a.out, &p, cfg.exposure, cfg.view)?;
+    let contrast = pt::look_contrast(&scene_look);
+    pt::save_image(&a.out, &p, cfg.exposure, cfg.view, contrast, !a.no_denoise)?;
     println!("Saved {} (render {:.2}s)", a.out.display(), p.elapsed());
     Ok(())
 }

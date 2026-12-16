@@ -11,8 +11,7 @@ const PTX: &str = include_str!("../../cuda/pathtrace.ptx");
 #[derive(Clone, Copy)]
 struct KParams {
     p: GpuParams,
-    ptrs: [u64; 13],
-    _pad: u64,
+    ptrs: [u64; 14],
     tile: [u32; 4],
     smp: [u32; 4],
 }
@@ -24,6 +23,7 @@ pub struct CudaTracer {
     func: CuFunction,
     bufs: Vec<CuDevicePtr>,
     accum: CuDevicePtr,
+    aux: CuDevicePtr,
     host: Vec<[f32; 4]>,
     params: GpuParams,
     label: String,
@@ -54,7 +54,8 @@ impl CudaTracer {
             func: std::ptr::null_mut(),
             bufs: Vec::new(),
             accum: 0,
-            host: vec![[0.0; 4]; (tile * tile) as usize],
+            aux: 0,
+            host: vec![[0.0; 4]; (tile * tile * 3) as usize],
             params: d.params,
             label: format!("CUDA GPU {gpu} ({})", info.name),
         };
@@ -86,6 +87,7 @@ impl CudaTracer {
             unsafe { check((c.cuMemcpyHtoD_v2)(p, data.as_ptr() as *const c_void, data.len()), "cuMemcpyHtoD")? };
         }
         t.accum = t.alloc((tile * tile * 16) as usize)?;
+        t.aux = t.alloc((tile * tile * 32) as usize)?;
         Ok(t)
     }
 
@@ -98,20 +100,22 @@ impl CudaTracer {
 }
 
 impl TileRenderer for CudaTracer {
-    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<&[[f32; 4]]> {
+    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<(&[[f32; 4]], &[[f32; 4]])> {
         let c = cuda()?;
         let n = (tile[2] * tile[3]) as usize;
         unsafe {
             check((c.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent")?;
             if reset {
                 check((c.cuMemsetD8_v2)(self.accum, 0, n * 16), "cuMemsetD8")?;
+                check((c.cuMemsetD8_v2)(self.aux, 0, n * 32), "cuMemsetD8")?;
             }
-            let mut ptrs = [0u64; 13];
+            let mut ptrs = [0u64; 14];
             ptrs[..10].copy_from_slice(&self.bufs[..10]);
             ptrs[10] = self.accum;
             ptrs[11] = self.bufs[10];
             ptrs[12] = self.bufs[11];
-            let mut kp = KParams { p: self.params, ptrs, _pad: 0, tile, smp: [start, count, 0, 0] };
+            ptrs[13] = self.aux;
+            let mut kp = KParams { p: self.params, ptrs, tile, smp: [start, count, 0, 0] };
             let mut args = [&mut kp as *mut KParams as *mut c_void];
             check(
                 (c.cuLaunchKernel)(
@@ -134,8 +138,12 @@ impl TileRenderer for CudaTracer {
                 (c.cuMemcpyDtoH_v2)(self.host.as_mut_ptr() as *mut c_void, self.accum, n * 16),
                 "cuMemcpyDtoH",
             )?;
+            check(
+                (c.cuMemcpyDtoH_v2)(self.host[n..].as_mut_ptr() as *mut c_void, self.aux, n * 32),
+                "cuMemcpyDtoH",
+            )?;
         }
-        Ok(&self.host[..n])
+        Ok(self.host[..n * 3].split_at(n))
     }
 
     fn label(&self) -> String {
@@ -154,6 +162,9 @@ impl Drop for CudaTracer {
                 (c.cuCtxSetCurrent)(self.ctx);
                 for &b in &self.bufs {
                     (c.cuMemFree_v2)(b);
+                }
+                if self.aux != 0 {
+                    (c.cuMemFree_v2)(self.aux);
                 }
                 if self.accum != 0 {
                     (c.cuMemFree_v2)(self.accum);

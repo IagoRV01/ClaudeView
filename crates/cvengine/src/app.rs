@@ -93,6 +93,8 @@ enum Action {
     FrameSelected,
     Select(Option<u32>),
     SceneCamera,
+    ToggleRenderMode,
+    SaveView,
     Quit,
 }
 
@@ -113,10 +115,10 @@ struct RenderUi {
     agx: bool,
     scene_camera: bool,
     exposure: f32,
-    live_samples: u32,
     live_scale: u32,
     live_move_scale: u32,
-    live_bounces: u32,
+    contrast: f32,
+    denoise: bool,
 }
 
 #[derive(Default)]
@@ -174,6 +176,11 @@ struct State {
     live_tick: Instant,
     cam_key: Vec<f32>,
     cam_moved: Instant,
+    prev_shading: Shading,
+    dn_job: Option<std::thread::JoinHandle<(u32, u32, Vec<u8>)>>,
+    dn_gen: u64,
+    dn_spp: f32,
+    live_img: Option<(u32, u32, Vec<u8>)>,
     render_tex: Option<egui::TextureHandle>,
     render_ver: u64,
     render_tick: Instant,
@@ -279,10 +286,10 @@ impl State {
                 agx: true,
                 scene_camera: true,
                 exposure: 0.0,
-                live_samples: 512,
-                live_scale: 50,
+                live_scale: 100,
                 live_move_scale: 25,
-                live_bounces: 4,
+                contrast: 1.0,
+                denoise: true,
             },
             gpus,
             cuda_gpus,
@@ -294,6 +301,11 @@ impl State {
             live_tick: Instant::now(),
             cam_key: Vec::new(),
             cam_moved: Instant::now(),
+            prev_shading: Shading::Solid,
+            dn_job: None,
+            dn_gen: u64::MAX,
+            dn_spp: 0.0,
+            live_img: None,
             render_tex: None,
             render_ver: u64::MAX,
             render_tick: Instant::now(),
@@ -634,19 +646,22 @@ impl State {
             KeyCode::NumpadSubtract | KeyCode::Minus => self.cam.zoom(1.25),
             KeyCode::Home => self.actions.push(Action::FrameAll),
             KeyCode::NumpadDecimal | KeyCode::Period | KeyCode::KeyF => self.actions.push(Action::FrameSelected),
-            KeyCode::F12 => self.actions.push(Action::Render),
+            KeyCode::F12 if ctrl => self.actions.push(Action::Render),
+            KeyCode::F12 => self.actions.push(Action::ToggleRenderMode),
+            KeyCode::KeyS if ctrl => self.actions.push(Action::SaveView),
             KeyCode::KeyZ if self.input.shift => self.set.wire_overlay = !self.set.wire_overlay,
             KeyCode::KeyZ => {
                 self.set.shading = match self.set.shading {
                     Shading::Solid => Shading::Material,
-                    Shading::Material => Shading::Rendered,
-                    Shading::Rendered => Shading::Wire,
+                    Shading::Material => Shading::Wire,
+                    Shading::Rendered => Shading::Rendered,
                     Shading::Wire => Shading::Solid,
                 }
             }
             KeyCode::KeyT => self.show_outliner = !self.show_outliner,
             KeyCode::KeyN => self.show_props = !self.show_props,
             KeyCode::KeyO if ctrl => self.actions.push(Action::OpenDialog),
+            KeyCode::Escape if self.set.shading == Shading::Rendered => self.actions.push(Action::ToggleRenderMode),
             KeyCode::Escape => {
                 if self.job.as_ref().map(|j| !j.progress.done()).unwrap_or(false) {
                     self.actions.push(Action::CancelRender);
@@ -939,6 +954,7 @@ impl State {
                     self.rui.height = rs.height.max(16);
                     self.rui.exposure = rs.exposure;
                     self.rui.agx = !rs.view_transform.eq_ignore_ascii_case("standard");
+                    self.rui.contrast = pt::look_contrast(&rs.look);
                     self.rui.scene_camera = scene.meta.camera.is_some();
                     self.scene = Some(scene);
                     self.scene_path = Some(path);
@@ -1012,6 +1028,32 @@ impl State {
                         j.cancel();
                     }
                 }
+                Action::ToggleRenderMode => {
+                    if self.set.shading == Shading::Rendered {
+                        self.set.shading = self.prev_shading;
+                    } else if self.scene.is_none() {
+                        self.status = "Abre una escena primero".into();
+                    } else {
+                        self.prev_shading = self.set.shading;
+                        self.set.shading = Shading::Rendered;
+                        let has_cam = self.scene.as_ref().map(|s| s.meta.camera.is_some()).unwrap_or(false);
+                        if self.rui.scene_camera && has_cam {
+                            self.actions.push(Action::SceneCamera);
+                        }
+                    }
+                }
+                Action::SaveView => match &self.live_img {
+                    Some((w, h, px)) if self.set.shading == Shading::Rendered => {
+                        if let Some(p) = rfd::FileDialog::new().set_title("Guardar vista renderizada").add_filter("PNG", &["png"]).set_file_name("vista.png").save_file() {
+                            let r = image::RgbaImage::from_raw(*w, *h, px.clone()).map(|i| i.save(&p));
+                            self.status = match r {
+                                Some(Ok(())) => format!("Vista guardada en {}", p.display()),
+                                _ => "Error al guardar la vista".into(),
+                            };
+                        }
+                    }
+                    _ => self.status = "Pulsa F12 para renderizar la vista antes de guardarla".into(),
+                },
                 Action::SaveRender => {
                     if let Some(j) = &self.job {
                         if let Some(p) = rfd::FileDialog::new()
@@ -1022,7 +1064,7 @@ impl State {
                             .save_file()
                         {
                             let view = if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard };
-                            match pt::save_image(&p, &j.progress, self.rui.exposure, view) {
+                            match pt::save_image(&p, &j.progress, self.rui.exposure, view, self.rui.contrast, self.rui.denoise) {
                                 Ok(()) => self.status = format!("Render guardado en {}", p.display()),
                                 Err(e) => self.status = format!("Error al guardar: {e:#}"),
                             }
@@ -1178,7 +1220,7 @@ impl State {
             width: 16,
             height: 16,
             spp: 1,
-            max_bounces: self.rui.live_bounces.max(1),
+            max_bounces: self.rui.bounces.max(1),
             clamp: self.rui.clamp,
             exposure: self.rui.exposure,
             view: if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard },
@@ -1217,15 +1259,49 @@ impl State {
             cfg.max_bounces = cfg.max_bounces.min(2);
         }
         let params = live.params_for(&cfg);
-        live.set_view(params, cfg.width, cfg.height, self.rui.live_samples.max(1));
+        let max_spp = self.rui.spp.max(1);
+        live.set_view(params, cfg.width, cfg.height, max_spp);
 
-        // Upload the progressive image to an egui texture (throttled).
+        let view = if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard };
+        let (exposure, contrast) = (self.rui.exposure, self.rui.contrast);
+        // Finished denoise job -> texture.
+        if self.dn_job.as_ref().map(|h| h.is_finished()).unwrap_or(false) {
+            if let Ok((w, h, px)) = self.dn_job.take().unwrap().join() {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+                match &mut self.live_tex {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => self.live_tex = Some(self.egui_ctx.load_texture("live", img, egui::TextureOptions::LINEAR)),
+                }
+                self.live_img = Some((w, h, px));
+            }
+        }
         let ver = live.shared.version.load(Relaxed);
-        if ver != self.live_ver && self.live_tick.elapsed().as_millis() >= 30 {
+        if self.rui.denoise {
+            // Denoise in the background whenever the image improved enough (new view,
+            // +60% samples, or finished), like Blender's viewport denoiser.
+            if self.dn_job.is_none() && ver != self.live_ver {
+                let film = live.shared.film.lock().unwrap();
+                let spp = film.avg_samples();
+                let done = spp >= max_spp as f32 - 0.01;
+                let need = film.gen != self.dn_gen || spp >= self.dn_spp * 1.6 || (done && self.dn_spp < spp);
+                if film.w > 0 && film.covered() && need {
+                    let (w, h, px, aux) = (film.w, film.h, film.px.clone(), film.aux.clone());
+                    self.dn_gen = film.gen;
+                    self.dn_spp = spp;
+                    self.live_ver = ver;
+                    drop(film);
+                    self.dn_job = Some(std::thread::spawn(move || {
+                        let d = pt::denoise::denoise(w as usize, h as usize, &px, &aux);
+                        (w, h, pt::tonemap_look(&d, exposure, view, contrast))
+                    }));
+                }
+            }
+        } else if ver != self.live_ver && self.live_tick.elapsed().as_millis() >= 30 {
             let film = live.shared.film.lock().unwrap();
             if film.w > 0 && (film.covered() || self.live_tex.is_none() || film.started.elapsed().as_millis() > 400) {
-                let px = pt::tonemap(&film.px, self.rui.exposure, if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard });
+                let px = pt::tonemap_look(&film.px, exposure, view, contrast);
                 let img = egui::ColorImage::from_rgba_unmultiplied([film.w as usize, film.h as usize], &px);
+                self.live_img = Some((film.w, film.h, px));
                 drop(film);
                 match &mut self.live_tex {
                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -1249,7 +1325,7 @@ impl State {
         let p = &j.progress;
         let px = {
             let film = p.film.lock().unwrap();
-            pt::tonemap(&film, self.rui.exposure, if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard })
+            pt::tonemap_look(&film, self.rui.exposure, if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard }, self.rui.contrast)
         };
         let img = egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &px);
         match &mut self.render_tex {
@@ -1293,8 +1369,9 @@ impl State {
                         ("Num0", "Cámara de la escena"),
                         ("Inicio", "Encuadrar todo"),
                         ("F / Num.", "Encuadrar selección"),
-                        ("Z / Shift+Z", "Cambiar sombreado (incluye Render en tiempo real) / alambre"),
-                        ("F12", "Renderizar imagen"),
+                        ("Z / Shift+Z", "Cambiar sombreado / alambre superpuesto"),
+                        ("F12", "Render en el viewport (te puedes mover dentro) · Esc sale"),
+                        ("Ctrl+F12 · Ctrl+S", "Render a archivo · guardar la vista renderizada"),
                         ("T / N", "Mostrar outliner / propiedades"),
                         ("Ctrl+O", "Abrir escena (.cvscene o .blend)"),
                     ] {
@@ -1343,7 +1420,16 @@ impl State {
                 ui.checkbox(&mut self.set.show_grid, "Rejilla");
             });
             ui.menu_button("Render", |ui| {
-                if ui.button("Renderizar imagen  (F12)").clicked() {
+                if ui.button("Render en el viewport  (F12)").clicked() {
+                    self.actions.push(Action::ToggleRenderMode);
+                    ui.close();
+                }
+                if ui.button("Guardar vista renderizada  (Ctrl+S)").clicked() {
+                    self.actions.push(Action::SaveView);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Renderizar imagen a archivo  (Ctrl+F12)").clicked() {
                     self.actions.push(Action::Render);
                     ui.close();
                 }
@@ -1363,7 +1449,11 @@ impl State {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.toggle_value(&mut self.set.wire_overlay, "Alambre superpuesto");
                 ui.separator();
-                ui.selectable_value(&mut self.set.shading, Shading::Rendered, "Render (tiempo real)");
+                let rendering = self.set.shading == Shading::Rendered;
+                if ui.selectable_label(rendering, "🎬 Render F12").clicked() {
+                    self.actions.push(Action::ToggleRenderMode);
+                }
+                ui.separator();
                 ui.selectable_value(&mut self.set.shading, Shading::Material, "Material");
                 ui.selectable_value(&mut self.set.shading, Shading::Solid, "Sólido");
                 ui.selectable_value(&mut self.set.shading, Shading::Wire, "Alambre");
@@ -1437,26 +1527,6 @@ impl State {
     fn properties(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::CollapsingHeader::new("🎬 Render (F12)").default_open(true).show(ui, |ui| self.render_props(ui));
-            egui::CollapsingHeader::new("⚡ Render en tiempo real (viewport)").default_open(true).show(ui, |ui| {
-                ui.label(egui::RichText::new("Modo 'Render (tiempo real)' o Z. Usa las GPUs elegidas arriba.").small().weak());
-                egui::Grid::new("live").num_columns(2).show(ui, |ui| {
-                    ui.label("Muestras máx.");
-                    ui.add(egui::DragValue::new(&mut self.rui.live_samples).range(1..=65536));
-                    ui.end_row();
-                    ui.label("Resolución %");
-                    ui.add(egui::Slider::new(&mut self.rui.live_scale, 10..=100));
-                    ui.end_row();
-                    ui.label("% al moverse");
-                    ui.add(egui::Slider::new(&mut self.rui.live_move_scale, 5..=100));
-                    ui.end_row();
-                    ui.label("Rebotes");
-                    ui.add(egui::DragValue::new(&mut self.rui.live_bounces).range(1..=32));
-                    ui.end_row();
-                });
-                if ui.button("Activar render en tiempo real").clicked() {
-                    self.set.shading = Shading::Rendered;
-                }
-            });
             egui::CollapsingHeader::new("🖥 Viewport").default_open(true).show(ui, |ui| {
                 ui.add(egui::Slider::new(&mut self.set.lod_error_px, 0.25..=16.0).logarithmic(true).text("Error LOD (px)"));
                 ui.add(egui::Slider::new(&mut self.set.cull_px, 0.0..=8.0).text("Descartar < px"));
@@ -1555,11 +1625,27 @@ impl State {
             });
             ui.end_row();
         });
+        egui::Grid::new("rs2").num_columns(2).show(ui, |ui| {
+            ui.label("Contraste (look)");
+            ui.add(egui::DragValue::new(&mut self.rui.contrast).range(0.3..=2.5).speed(0.01));
+            ui.end_row();
+            ui.label("Resolución viewport %");
+            ui.add(egui::Slider::new(&mut self.rui.live_scale, 10..=100));
+            ui.end_row();
+            ui.label("% al moverse");
+            ui.add(egui::Slider::new(&mut self.rui.live_move_scale, 5..=100));
+            ui.end_row();
+        });
+        ui.checkbox(&mut self.rui.denoise, "Denoiser (quita la 'nieve' del ruido)");
         let has_cam = self.scene.as_ref().map(|s| s.meta.camera.is_some()).unwrap_or(false);
         ui.add_enabled(has_cam, egui::Checkbox::new(&mut self.rui.scene_camera, "Usar cámara de la escena (si no, la vista actual)"));
         ui.horizontal(|ui| {
             let running = self.job.as_ref().map(|j| !j.progress.done()).unwrap_or(false);
-            if ui.add_enabled(self.scene.is_some(), egui::Button::new("▶ Renderizar (F12)")).clicked() {
+            let label = if self.set.shading == Shading::Rendered { "■ Salir del render (Esc)" } else { "▶ Render F12 (en el viewport)" };
+            if ui.add_enabled(self.scene.is_some(), egui::Button::new(label)).clicked() {
+                self.actions.push(Action::ToggleRenderMode);
+            }
+            if ui.add_enabled(self.scene.is_some(), egui::Button::new("Imagen a archivo (Ctrl+F12)")).clicked() {
                 self.actions.push(Action::Render);
             }
             if running && ui.button("■ Cancelar").clicked() {
@@ -1649,9 +1735,10 @@ impl State {
                     } else {
                         let f = l.shared.film.lock().unwrap();
                         format!(
-                            "Render · {:.0} / {} muestras · {}x{} · {:.1}s · {}",
+                            "Render F12 · {:.0} / {} muestras{} · {}x{} · {:.1}s · {}   ·   muévete con WASD/ratón · Esc salir · Ctrl+S guardar",
                             f.avg_samples(),
-                            self.rui.live_samples,
+                            self.rui.spp,
+                            if self.rui.denoise { " · denoiser" } else { "" },
                             f.w,
                             f.h,
                             f.started.elapsed().as_secs_f32(),

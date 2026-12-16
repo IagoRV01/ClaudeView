@@ -34,6 +34,8 @@ struct Push { tile: vec4<u32>, smp: vec4<u32> };
 @group(0) @binding(11) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(12) var<storage, read> lnodes: array<Node>;
 @group(0) @binding(13) var<storage, read> lpower: array<f32>;
+// Denoiser guides per pixel: [albedo.rgb, depth], [normal.xyz, 0] (summed over samples)
+@group(0) @binding(14) var<storage, read_write> aux: array<vec4<f32>>;
 var<immediate> pc: Push;
 
 const PI: f32 = 3.14159265358979;
@@ -41,6 +43,9 @@ const INF: f32 = 1e30;
 const NONE: u32 = 0xffffffffu;
 
 var<private> rng: u32;
+var<private> aov_alb: vec3<f32>;
+var<private> aov_nrm: vec3<f32>;
+var<private> aov_dep: f32;
 
 fn hash(x0: u32) -> u32 {
     var x = x0;
@@ -430,6 +435,9 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> vec3<f32> {
     var rd = rd0;
     var thr = vec3<f32>(1.0);
     var acc = vec3<f32>(0.0);
+    aov_alb = vec3<f32>(1.0);
+    aov_nrm = vec3<f32>(0.0);
+    aov_dep = 0.0;
     let clampv = P.world.w;
     for (var bounce = 0u; bounce <= P.size.z; bounce = bounce + 1u) {
         let h = trace(ro, rd, INF, false);
@@ -458,6 +466,11 @@ fn radiance(ro0: vec3<f32>, rd0: vec3<f32>) -> vec3<f32> {
         if (dot(n, ng) < 0.0) { n = n - 2.0 * dot(n, ng) * ng; }
         let wo = -rd;
         if (dot(n, wo) <= 0.0) { n = ng; }
+        if (bounce == 0u) {
+            aov_alb = base;
+            aov_nrm = n;
+            aov_dep = h.t;
+        }
 
         var em = thr * m.emis.rgb;
         if (bounce > 0u && lum(em) > clampv) { em = em * (clampv / lum(em)); }
@@ -511,6 +524,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let H = P.size.y;
     if (x >= W || y >= H) { return; }
     var sum = vec3<f32>(0.0);
+    var salb = vec3<f32>(0.0);
+    var snrm = vec3<f32>(0.0);
+    var sdep = 0.0;
+    var sl2 = 0.0;
     for (var s = 0u; s < pc.smp.y; s = s + 1u) {
         let si = pc.smp.x + s;
         rng = hash(hash(y * W + x) ^ hash(si * 0x9e3779b9u + 1u));
@@ -529,8 +546,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = radiance(ro, rd);
         if (c.x == c.x && c.y == c.y && c.z == c.z) {
             sum = sum + c;
+            let l = lum(c);
+            sl2 = sl2 + l * l;
         }
+        salb = salb + aov_alb;
+        snrm = snrm + aov_nrm;
+        sdep = sdep + aov_dep;
     }
     let idx = ly * pc.tile.z + lx;
     accum[idx] = accum[idx] + vec4<f32>(sum, f32(pc.smp.y));
+    aux[idx * 2u] = aux[idx * 2u] + vec4<f32>(salb, sdep);
+    aux[idx * 2u + 1u] = aux[idx * 2u + 1u] + vec4<f32>(snrm, sl2);
 }

@@ -45,6 +45,8 @@ pub struct Film {
     pub h: u32,
     /// rgb sum + sample count per pixel
     pub px: Vec<[f32; 4]>,
+    /// Denoiser guides, 2 per pixel.
+    pub aux: Vec<[f32; 4]>,
     pub tiles_done: usize,
     pub tiles_per_pass: usize,
     pub sample_px: u64,
@@ -123,6 +125,7 @@ impl LiveRender {
                 w: 0,
                 h: 0,
                 px: Vec::new(),
+                aux: Vec::new(),
                 tiles_done: 0,
                 tiles_per_pass: 1,
                 sample_px: 0,
@@ -181,6 +184,8 @@ impl LiveRender {
         f.h = h;
         f.px.clear();
         f.px.resize((w * h) as usize, [0.0; 4]);
+        f.aux.clear();
+        f.aux.resize((w * h * 2) as usize, [0.0; 4]);
         f.tiles_done = 0;
         f.tiles_per_pass = v.tiles.len().max(1);
         f.sample_px = 0;
@@ -219,7 +224,7 @@ fn worker(sh: &Shared, dev: DeviceSpec) -> anyhow::Result<()> {
             tracer.set_params(&job.params);
             cur_gen = job.gen;
         }
-        let acc = tracer.render_batch(job.tile, job.start, job.count, true)?;
+        let (acc, aux) = tracer.render_batch(job.tile, job.start, job.count, true)?;
         let mut f = sh.film.lock().unwrap();
         if f.gen != job.gen {
             continue; // the camera moved meanwhile: drop this stale tile
@@ -235,6 +240,14 @@ fn worker(sh: &Shared, dev: DeviceSpec) -> anyhow::Result<()> {
                 p[1] += a[1];
                 p[2] += a[2];
                 p[3] += a[3];
+                for k in 0..2 {
+                    let b = aux[(y * t[2] as usize + x) * 2 + k];
+                    let q = &mut f.aux[(row + x) * 2 + k];
+                    q[0] += b[0];
+                    q[1] += b[1];
+                    q[2] += b[2];
+                    q[3] += b[3];
+                }
             }
         }
         f.tiles_done += 1;

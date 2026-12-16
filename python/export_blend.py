@@ -606,6 +606,54 @@ if cam_ob is not None and cam_ob.type == "CAMERA":
     }
 
 # ---------------------------------------------------------------- world
+def bake_world(W, width=1024):
+    """Render the world alone through an equirectangular camera -> HDR texture index."""
+    progress("baking-world")
+    path = OUT + ".world.exr"
+    sc = None
+    try:
+        sc = bpy.data.scenes.new("cv_world_bake")
+        sc.world = W
+        sc.render.engine = "CYCLES"
+        sc.cycles.device = "CPU"
+        sc.cycles.samples = 64
+        sc.cycles.use_denoising = False
+        sc.render.resolution_x = width
+        sc.render.resolution_y = width // 2
+        sc.render.resolution_percentage = 100
+        sc.render.film_transparent = False
+        cd = bpy.data.cameras.new("cv_pano")
+        cd.type = "PANO"
+        if hasattr(cd, "panorama_type"):
+            cd.panorama_type = "EQUIRECTANGULAR"
+        else:
+            cd.cycles.panorama_type = "EQUIRECTANGULAR"
+        co = bpy.data.objects.new("cv_pano", cd)
+        sc.collection.objects.link(co)
+        sc.camera = co
+        # Center of the image = +X, up = +Z (same convention as Blender's Environment Texture).
+        co.rotation_euler = (math.pi / 2, 0.0, -math.pi / 2)
+        sc.render.image_settings.file_format = "OPEN_EXR"
+        sc.render.image_settings.color_depth = "32"
+        sc.render.filepath = path
+        bpy.ops.render.render(write_still=True, scene=sc.name)
+        img = bpy.data.images.load(path)
+        idx = export_image(img, hdr=True)
+        bpy.data.images.remove(img)
+        return idx
+    except Exception as e:
+        print(f"CVWARN world bake failed: {e}", flush=True)
+        return -1
+    finally:
+        if sc is not None:
+            bpy.data.scenes.remove(sc)
+        try:
+            import os
+            os.remove(path)
+        except Exception:
+            pass
+
+
 world = {"color": [0.05, 0.05, 0.05], "strength": 1.0, "env_texture": -1, "env_rotation_z": 0.0}
 W = scene.world
 if W is not None:
@@ -627,15 +675,24 @@ if W is not None:
                             rot = mp.inputs.get("Rotation")
                             if rot is not None:
                                 world["env_rotation_z"] = float(rot.default_value[2])
-                    elif find_upstream(c, "TEX_SKY") is not None:
-                        world["color"] = [0.45, 0.6, 0.9]
+                    else:
+                        # Procedural world (sky texture, gradients, light-path tricks...):
+                        # bake it to an HDR equirect map with Cycles (world only, no geometry).
+                        baked = bake_world(W)
+                        if baked >= 0:
+                            world["env_texture"] = baked
+                            world["color"] = [1.0, 1.0, 1.0]
+                            world["strength"] = 1.0
+                        else:
+                            world["color"] = [0.45, 0.6, 0.9]
                 break
 
 # ---------------------------------------------------------------- render settings
 render = {"width": int(rx / scene.render.pixel_aspect_x), "height": int(ry / scene.render.pixel_aspect_y),
           "samples": 128, "max_bounces": 8,
           "exposure": float(scene.view_settings.exposure),
-          "view_transform": scene.view_settings.view_transform}
+          "view_transform": scene.view_settings.view_transform,
+          "look": scene.view_settings.look}
 cy = getattr(scene, "cycles", None)
 if cy is not None:
     try:

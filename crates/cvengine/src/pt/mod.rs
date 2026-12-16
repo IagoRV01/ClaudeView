@@ -4,6 +4,7 @@
 
 pub mod cuda;
 pub mod cuda_ffi;
+pub mod denoise;
 pub mod live;
 pub mod vulkan;
 
@@ -416,6 +417,8 @@ pub struct Progress {
     pub height: u32,
     /// Per pixel: rgb sum, sample count.
     pub film: Mutex<Vec<[f32; 4]>>,
+    /// Denoiser guides (2 per pixel). Lock after `film` when taking both.
+    pub aux: Mutex<Vec<[f32; 4]>>,
     pub tiles_total: usize,
     pub tiles_done: AtomicUsize,
     pub samples_total: u64,
@@ -462,7 +465,8 @@ impl Shared {
 pub trait TileRenderer {
     /// Adds `count` samples starting at `start` to the tile accumulator (cleared when
     /// `reset`) and returns the accumulator (rgb sum + sample count per pixel).
-    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<&[[f32; 4]]>;
+    /// Second slice: denoiser guides, 2 entries per pixel ([albedo, depth], [normal, 0]), summed.
+    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<(&[[f32; 4]], &[[f32; 4]])>;
     fn label(&self) -> String;
     /// Changes camera/resolution/bounces between batches (used by the live viewport render).
     fn set_params(&mut self, p: &GpuParams);
@@ -489,7 +493,7 @@ pub fn worker_loop(shared: &Shared, r: &mut dyn TileRenderer) -> Result<()> {
             }
             let n = batch.min(spp - s);
             let t = Instant::now();
-            let acc = r.render_batch(tile, s, n, s == 0)?;
+            let (acc, aux) = r.render_batch(tile, s, n, s == 0)?;
             let dt = t.elapsed().as_secs_f32();
             // Keep every GPU submission short (<~100 ms) so Windows' TDR never kicks in
             // and the UI stays responsive, but long enough to amortize overhead.
@@ -500,11 +504,13 @@ pub fn worker_loop(shared: &Shared, r: &mut dyn TileRenderer) -> Result<()> {
             }
             {
                 let mut film = shared.progress.film.lock().unwrap();
+                let mut faux = shared.progress.aux.lock().unwrap();
                 let w = shared.cfg.width as usize;
+                let tw = tile[2] as usize;
                 for y in 0..tile[3] as usize {
                     let row = (tile[1] as usize + y) * w + tile[0] as usize;
-                    let src = &acc[y * tile[2] as usize..(y + 1) * tile[2] as usize];
-                    film[row..row + tile[2] as usize].copy_from_slice(src);
+                    film[row..row + tw].copy_from_slice(&acc[y * tw..(y + 1) * tw]);
+                    faux[row * 2..(row + tw) * 2].copy_from_slice(&aux[y * tw * 2..(y + 1) * tw * 2]);
                 }
             }
             let px = n as u64 * tile[2] as u64 * tile[3] as u64;
@@ -554,6 +560,7 @@ impl RenderJob {
             width: w,
             height: h,
             film: Mutex::new(vec![[0.0; 4]; (w * h) as usize]),
+            aux: Mutex::new(vec![[0.0; 4]; (w * h * 2) as usize]),
             tiles_total: tiles.len(),
             tiles_done: AtomicUsize::new(0),
             samples_total: w as u64 * h as u64 * cfg.spp as u64,
@@ -600,7 +607,29 @@ impl RenderJob {
 }
 
 // ------------------------------------------------------------------ tonemapping
-fn agx(c: Vec3) -> Vec3 {
+/// Contrast of Blender's AgX looks (applied in AgX log space around middle grey).
+pub fn look_contrast(look: &str) -> f32 {
+    let l = look.to_ascii_lowercase();
+    if l.contains("very high") {
+        1.55
+    } else if l.contains("medium high") {
+        1.2
+    } else if l.contains("high") {
+        1.35
+    } else if l.contains("medium low") {
+        0.9
+    } else if l.contains("very low") {
+        0.65
+    } else if l.contains("low") {
+        0.8
+    } else if l.contains("punchy") {
+        1.15
+    } else {
+        1.0
+    }
+}
+
+fn agx(c: Vec3, contrast: f32) -> Vec3 {
     // Minimal AgX (Benjamin Wrensch's fit of Troy Sobotka's AgX), close to Blender's default.
     let m0 = Vec3::new(0.842479062253094, 0.0423282422610123, 0.0423756549057051);
     let m1 = Vec3::new(0.0784335999999992, 0.878468636469772, 0.0784336);
@@ -608,7 +637,9 @@ fn agx(c: Vec3) -> Vec3 {
     let v = m0 * c.x + m1 * c.y + m2 * c.z;
     let (min_ev, max_ev) = (-12.47393f32, 4.026069f32);
     let f = |x: f32| {
-        let x = ((x.max(1e-10).log2() - min_ev) / (max_ev - min_ev)).clamp(0.0, 1.0);
+        let x = (x.max(1e-10).log2() - min_ev) / (max_ev - min_ev);
+        let pivot = (0.18f32.log2() - min_ev) / (max_ev - min_ev);
+        let x = ((x - pivot) * contrast + pivot).clamp(0.0, 1.0);
         let x2 = x * x;
         let x4 = x2 * x2;
         15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
@@ -629,8 +660,8 @@ fn srgb_oetf(x: f32) -> f32 {
     }
 }
 
-/// Film (rgb sum + count) -> display RGBA8.
-pub fn tonemap(film: &[[f32; 4]], exposure: f32, view: ViewTransform) -> Vec<u8> {
+/// Film (rgb sum + count) -> display RGBA8, with an AgX look contrast (see `look_contrast`).
+pub fn tonemap_look(film: &[[f32; 4]], exposure: f32, view: ViewTransform, contrast: f32) -> Vec<u8> {
     use rayon::prelude::*;
     let k = 2f32.powf(exposure);
     let mut out = vec![0u8; film.len() * 4];
@@ -641,7 +672,7 @@ pub fn tonemap(film: &[[f32; 4]], exposure: f32, view: ViewTransform) -> Vec<u8>
         }
         let c = Vec3::new(p[0], p[1], p[2]) * (k / p[3]);
         let d = match view {
-            ViewTransform::AgX => agx(c),
+            ViewTransform::AgX => agx(c, contrast),
             ViewTransform::Standard => Vec3::new(srgb_oetf(c.x), srgb_oetf(c.y), srgb_oetf(c.z)),
         };
         o[0] = (d.x * 255.0 + 0.5) as u8;
@@ -652,8 +683,14 @@ pub fn tonemap(film: &[[f32; 4]], exposure: f32, view: ViewTransform) -> Vec<u8>
     out
 }
 
-pub fn save_image(path: &std::path::Path, p: &Progress, exposure: f32, view: ViewTransform) -> Result<()> {
-    let film = p.film.lock().unwrap();
+pub fn save_image(path: &std::path::Path, p: &Progress, exposure: f32, view: ViewTransform, contrast: f32, denoise: bool) -> Result<()> {
+    let raw = p.film.lock().unwrap().clone();
+    let film = if denoise {
+        let aux = p.aux.lock().unwrap();
+        denoise::denoise(p.width as usize, p.height as usize, &raw, &aux)
+    } else {
+        raw
+    };
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if ext == "exr" {
         let k = 2f32.powf(exposure);
@@ -667,7 +704,7 @@ pub fn save_image(path: &std::path::Path, p: &Progress, exposure: f32, view: Vie
         let img = image::Rgba32FImage::from_raw(p.width, p.height, data).unwrap();
         img.save(path)?;
     } else {
-        let px = tonemap(&film, exposure, view);
+        let px = tonemap_look(&film, exposure, view, contrast);
         let img = image::RgbaImage::from_raw(p.width, p.height, px).unwrap();
         img.save(path)?;
     }

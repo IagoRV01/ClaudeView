@@ -16,7 +16,7 @@ struct KParams {
     const Inst* insts; const Mat* mats; const Tex* texs; const unsigned* texels; const Light* lights;
     float4* accum;
     const Node* lnodes; const float* lpower;
-    unsigned long long pad;
+    float4* aux;   // denoiser guides: [albedo, depth], [normal, 0] per pixel
     uint4 tile; uint4 smp;
 };
 
@@ -376,7 +376,8 @@ __device__ V3 eval_light(const KParams& K, unsigned li, V3 p, V3 n, V3 ng, V3 wo
     return v3(f.x, f.y, f.z) * radiance;
 }
 
-__device__ V3 radiance(const KParams& K, V3 ro, V3 rd, Rng& rng) {
+__device__ V3 radiance(const KParams& K, V3 ro, V3 rd, Rng& rng, V3& aalb, V3& anrm, float& adep) {
+    aalb = v3(1, 1, 1); anrm = v3(0, 0, 0); adep = 0.f;
     const Params& P = K.P;
     V3 thr = v3(1, 1, 1), acc = v3(0, 0, 0);
     float clampv = P.world.w;
@@ -409,6 +410,7 @@ __device__ V3 radiance(const KParams& K, V3 ro, V3 rd, Rng& rng) {
         if (dot(n, ng) < 0.f) n = n - ng * (2.f * dot(n, ng));
         V3 wo = -rd;
         if (dot(n, wo) <= 0.f) n = ng;
+        if (bounce == 0) { aalb = base; anrm = n; adep = h.t; }
 
         V3 em = thr * xyz(m.emis);
         if (bounce > 0 && lum(em) > clampv) em = em * (clampv / lum(em));
@@ -458,7 +460,8 @@ extern "C" __global__ void pathtrace(const KParams K) {
     const Params& P = K.P;
     unsigned W = P.size.x, H = P.size.y;
     if (x >= W || y >= H) return;
-    V3 sum = v3(0, 0, 0);
+    V3 sum = v3(0, 0, 0), salb = v3(0, 0, 0), snrm = v3(0, 0, 0);
+    float sdep = 0.f, sl2 = 0.f;
     for (unsigned s = 0; s < K.smp.y; ++s) {
         unsigned si = K.smp.x + s;
         Rng rng; rng.s = hashu(hashu(y * W + x) ^ hashu(si * 0x9e3779b9u + 1u));
@@ -473,10 +476,15 @@ extern "C" __global__ void pathtrace(const KParams K) {
             ro = xyz(P.cam_pos);
             rd = normalize(xyz(P.cam_fwd) + xyz(P.cam_right) * (nx * P.cam_fwd.w * P.cam_right.w) + xyz(P.cam_up) * (ny * P.cam_fwd.w));
         }
-        V3 c = radiance(K, ro, rd, rng);
-        if (c.x == c.x && c.y == c.y && c.z == c.z) sum = sum + c;
+        V3 al, nr; float dp;
+        V3 c = radiance(K, ro, rd, rng, al, nr, dp);
+        if (c.x == c.x && c.y == c.y && c.z == c.z) { sum = sum + c; float l = lum(c); sl2 += l * l; }
+        salb = salb + al; snrm = snrm + nr; sdep += dp;
     }
     unsigned idx = ly * K.tile.z + lx;
     float4 a = K.accum[idx];
     K.accum[idx] = make_float4(a.x + sum.x, a.y + sum.y, a.z + sum.z, a.w + (float)K.smp.y);
+    float4 b0 = K.aux[idx * 2], b1 = K.aux[idx * 2 + 1];
+    K.aux[idx * 2] = make_float4(b0.x + salb.x, b0.y + salb.y, b0.z + salb.z, b0.w + sdep);
+    K.aux[idx * 2 + 1] = make_float4(b1.x + snrm.x, b1.y + snrm.y, b1.z + snrm.z, b1.w + sl2);
 }

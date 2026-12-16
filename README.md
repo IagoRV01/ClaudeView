@@ -44,20 +44,20 @@ Formato binario propio pensado para cargar rápido escenas enormes:
 
 Medido en una RTX 5060 Ti con una escena real de **29,4 M de triángulos y 15.166 objetos**: unos 4–7 ms por frame (150–220 FPS) a 2400×1350, 0,7 s de subida a la GPU.
 
-### Render en tiempo real en el viewport (como Cycles en Blender)
+### F12: render dentro del viewport por el que te puedes mover
 
-Con el modo de sombreado **Render (tiempo real)** (botón arriba a la derecha, o la tecla Z) el viewport se convierte en un path tracer progresivo: renderiza lo que estés mirando y se reinicia en cuanto mueves la cámara. Así puedes recorrer **todo el archivo ya renderizado**, no solo la vista de la cámara de la escena.
+Al pulsar **F12** el viewport pasa a mostrar el render final (path tracing) desde la cámara de la escena. A partir de ahí **te puedes mover por todo el archivo** (WASD, ratón) y el render se rehace donde estés: mientras te mueves baja la resolución, y al pararte acumula muestras hasta las de la escena y aplica el **denoiser**, así que la imagen queda limpia, sin "nieve". **Esc** sale del render y **Ctrl+S** guarda lo que estás viendo.
 
-- Usa las mismas GPUs y backends que el F12 (Vulkan y/o CUDA, varias GPUs a la vez) en hilos persistentes, de modo que la interfaz sigue a más de 150 FPS mientras se renderiza.
-- Mientras te mueves baja la resolución (25 %) y los rebotes. Al parar sube a la resolución elegida y acumula muestras hasta el máximo.
-- Ajustes en *Propiedades → Render en tiempo real*: muestras máximas, resolución, resolución al moverse y rebotes.
-- Se pausa solo mientras haces un render F12.
+- Usa las GPUs y backends elegidos en *Propiedades → Render* (Vulkan y/o CUDA, varias GPUs a la vez) en hilos persistentes. La interfaz sigue a más de 150 FPS.
+- **Ctrl+F12** hace un render clásico a archivo a la resolución de la escena, en una ventana aparte, con guardado en PNG o EXR.
 
 ### Render final F12 (path tracer)
 
 - Path tracer con **BVH de dos niveles** (TLAS de instancias + BLAS por malla), materiales Principled aproximados (difuso + GGX metal/rugosidad), emisión, vidrio fino, **alpha-clip** (árboles y vallas), texturas y entorno HDRI.
 - **Árbol de luces** (light BVH con descenso estocástico por potencia/distancia, como el light tree de Cycles) para escenas con cientos de luces, más muestreo explícito del sol.
-- Transformada de vista **AgX** (la de Blender) o Standard; salida PNG o **EXR** (HDR).
+- **Denoiser** propio (à-trous con bordes preservados, tipo SVGF) guiado por albedo, normal, profundidad y la varianza de cada píxel; trabaja sobre la irradiancia separada del albedo, así que conserva el detalle de las texturas.
+- Transformada de vista **AgX** (la de Blender) con sus *looks* (por ejemplo, "Medium High Contrast") o Standard; salida PNG o **EXR** (HDR).
+- **Mundos procedurales** (Sky Texture, gradientes, trucos con Light Path…): el conversor los **hornea con Cycles** a un mapa HDR de entorno, así que el cielo y su iluminación coinciden con los de Blender.
 - **Dos backends con el mismo algoritmo**:
   - **Vulkan**: shader de cómputo WGSL compilado a SPIR-V con naga (no hace falta el SDK de Vulkan).
   - **CUDA**: kernel compilado a PTX y embebido; en ejecución solo necesita el **driver** de NVIDIA (`nvcuda.dll`), no el CUDA Toolkit.
@@ -86,7 +86,7 @@ Opciones: `--max-tex N` (tamaño máximo de textura, 2048 por defecto), `--chunk
 claudeview.exe escena.cvscene            # o arrastra el archivo a la ventana
 claudeview.exe escena.blend              # convierte automáticamente con blend2cv si hace falta
 claudeview.exe view escena.cvscene --gpu 1 --scene-camera
-claudeview.exe view escena.cvscene --shading rendered --render-devices cuda:0,cuda:1   # abre directamente en render en tiempo real
+claudeview.exe view escena.cvscene --shading rendered --render-devices cuda:0,cuda:1   # abre directamente en modo render (F12)
 ```
 
 Por defecto el viewport usa la GPU con más VRAM. Con `--gpu N` eliges otra (los índices coinciden con `nvidia-smi`).
@@ -103,8 +103,9 @@ Por defecto el viewport usa la GPU con más VRAM. Con `--gpu N` eliges otra (los
 | Num1 / Num3 / Num7 (Ctrl = vista opuesta) | Vista frontal / derecha / superior (también con 1/3/7) |
 | Num5 · Num0 | Perspectiva/ortográfica · cámara de la escena |
 | Inicio · F | Encuadrar todo · encuadrar selección |
-| Z · Shift+Z | Cambiar sombreado (Sólido → Material → **Render en tiempo real** → Alambre) · alambre superpuesto |
-| **F12** | **Renderizar** (los dispositivos se eligen en Propiedades → Render) |
+| Z · Shift+Z | Cambiar sombreado (Sólido → Material → Alambre) · alambre superpuesto |
+| **F12** · Esc | **Render en el viewport** (te puedes mover dentro) · salir del render |
+| Ctrl+S · Ctrl+F12 | Guardar la vista renderizada · render a archivo |
 | T · N · F1 | Outliner · propiedades · ayuda |
 
 ### 3. Render sin ventana (headless)
@@ -112,7 +113,7 @@ Por defecto el viewport usa la GPU con más VRAM. Con `--gpu N` eliges otra (los
 ```powershell
 # CUDA en la GPU 1
 claudeview.exe render escena.cvscene --devices cuda:1 --spp 256 -o render.png
-# Varias GPUs con CUDA
+# Varias GPUs con CUDA (el denoiser va activado; --no-denoise para quitarlo)
 claudeview.exe render escena.cvscene --backend cuda --gpus 0,1 -o render.exr
 # Mezclando backends
 claudeview.exe render escena.cvscene --devices vulkan:0,cuda:1 --width 3840

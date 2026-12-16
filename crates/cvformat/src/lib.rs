@@ -298,6 +298,9 @@ pub struct RenderSettings {
     pub max_bounces: u32,
     pub exposure: f32,
     pub view_transform: String,
+    /// Blender view "look", e.g. "AgX - Medium High Contrast".
+    #[serde(default)]
+    pub look: String,
 }
 
 impl Default for RenderSettings {
@@ -309,6 +312,7 @@ impl Default for RenderSettings {
             max_bounces: 8,
             exposure: 0.0,
             view_transform: "AgX".into(),
+            look: String::new(),
         }
     }
 }

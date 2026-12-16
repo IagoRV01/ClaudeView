@@ -12,6 +12,7 @@ pub struct VkTracer {
     ctx: Ctx,
     bufs: Vec<Buffer>,
     accum: Buffer,
+    aux: Buffer,
     readback: Buffer,
     dsl: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -60,11 +61,17 @@ impl VkTracer {
             MemoryLocation::GpuOnly,
             "accum",
         )?;
+        let aux = ctx.create_buffer(
+            tile_bytes * 2,
+            st | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+            "aux",
+        )?;
         let readback =
-            ctx.create_buffer(tile_bytes, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "readback")?;
+            ctx.create_buffer(tile_bytes * 3, vk::BufferUsageFlags::TRANSFER_DST, MemoryLocation::GpuToCpu, "readback")?;
 
         let dev = &ctx.device;
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..14)
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..15)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -77,7 +84,7 @@ impl VkTracer {
             let dsl = dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 13 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 14 },
             ];
             let pool = dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)?;
             let dsls = [dsl];
@@ -88,6 +95,7 @@ impl VkTracer {
             infos.push(info(accum.buf));
             infos.push(info(bufs[11].buf));
             infos.push(info(bufs[12].buf));
+            infos.push(info(aux.buf));
             let writes: Vec<vk::WriteDescriptorSet> = infos
                 .iter()
                 .enumerate()
@@ -120,13 +128,13 @@ impl VkTracer {
             )?[0];
             let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let label = format!("Vulkan GPU {} ({})", ctx.info.index, ctx.info.name);
-            Ok(VkTracer { ctx, bufs, accum, readback, dsl, pool, set, layout, pipeline, cmd, fence, label })
+            Ok(VkTracer { ctx, bufs, accum, aux, readback, dsl, pool, set, layout, pipeline, cmd, fence, label })
         }
     }
 }
 
 impl TileRenderer for VkTracer {
-    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<&[[f32; 4]]> {
+    fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<(&[[f32; 4]], &[[f32; 4]])> {
         let dev = &self.ctx.device;
         let n = (tile[2] * tile[3]) as usize;
         let bytes = (n * 16) as u64;
@@ -135,6 +143,7 @@ impl TileRenderer for VkTracer {
             dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             if reset {
                 dev.cmd_fill_buffer(self.cmd, self.accum.buf, 0, vk::WHOLE_SIZE, 0);
+                dev.cmd_fill_buffer(self.cmd, self.aux.buf, 0, vk::WHOLE_SIZE, 0);
                 memory_barrier(
                     dev,
                     self.cmd,
@@ -154,6 +163,7 @@ impl TileRenderer for VkTracer {
                 (vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_READ),
             );
             dev.cmd_copy_buffer(self.cmd, self.accum.buf, self.readback.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+            dev.cmd_copy_buffer(self.cmd, self.aux.buf, self.readback.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: bytes, size: bytes * 2 }]);
             memory_barrier(
                 dev,
                 self.cmd,
@@ -166,8 +176,8 @@ impl TileRenderer for VkTracer {
             dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
             dev.reset_fences(&[self.fence])?;
         }
-        let data: &[[f32; 4]] = bytemuck::cast_slice(&self.readback.mapped()[..n * 16]);
-        Ok(data)
+        let data: &[[f32; 4]] = bytemuck::cast_slice(&self.readback.mapped()[..n * 48]);
+        Ok(data.split_at(n))
     }
 
     fn label(&self) -> String {
@@ -197,6 +207,7 @@ impl Drop for VkTracer {
         }
         self.accum.destroy(ctx);
         self.readback.destroy(ctx);
+        self.aux.destroy(ctx);
         self.ctx.destroy();
     }
 }
