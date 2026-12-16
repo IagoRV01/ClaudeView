@@ -1,0 +1,17 @@
+[package]
+name = "cvformat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ClaudeView .cvscene binary scene format"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+lz4_flex.workspace = true
+rayon.workspace = true
+glam.workspace = true
+memmap2 = "0.9"

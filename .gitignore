@@ -1,0 +1,6 @@
+/target
+*.cvscene
+*.cvtmp.raw.*
+*.blend1
+/out
+autotest*.png

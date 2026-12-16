@@ -1,0 +1,24 @@
+[package]
+name = "cvconvert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Converts .blend files to .cvscene (uses Blender headless)"
+
+[[bin]]
+name = "blend2cv"
+path = "src/main.rs"
+
+[dependencies]
+cvformat = { path = "../cvformat" }
+anyhow.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+glam.workspace = true
+clap.workspace = true
+meshopt = "0.6"
+rfd = "0.15"
+memmap2 = "0.9"
