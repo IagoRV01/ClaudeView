@@ -142,6 +142,11 @@ examples/          script que genera una escena de demostración
 - No hay mapas de normales, SSS, volumetría ni desenfoque de movimiento.
 - El render es un path tracer por software (BVH propio), sin RT cores, para poder compartir el mismo algoritmo entre Vulkan y CUDA. El backend CUDA es unas 3 veces más rápido que el de Vulkan.
 
+## Autores
+
+- **Claude** (Anthropic, Claude Opus 5.5): diseño e implementación.
+- **[Iago (@IagoRV01)](https://github.com/IagoRV01)**: idea, requisitos, pruebas y mantenimiento.
+
 ## Licencia
 
 MIT. Ver [LICENSE](LICENSE).
