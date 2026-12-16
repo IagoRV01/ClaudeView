@@ -33,6 +33,8 @@ pub enum Shading {
     Wire,
     Solid,
     Material,
+    /// Live path-traced viewport (drawn by the UI on top; the raster pass is skipped).
+    Rendered,
 }
 
 impl Shading {
@@ -40,6 +42,7 @@ impl Shading {
         match s.to_ascii_lowercase().as_str() {
             "wire" | "wireframe" => Shading::Wire,
             "material" | "mat" | "textured" => Shading::Material,
+            "rendered" | "render" => Shading::Rendered,
             _ => Shading::Solid,
         }
     }
@@ -526,7 +529,7 @@ impl Viewport {
         let world = self.scene.as_ref().map(|s| s.scene.meta.world.color).unwrap_or([0.05; 3]);
         let shading = match set.shading {
             Shading::Solid => 0,
-            Shading::Material => 1,
+            Shading::Material | Shading::Rendered => 1,
             Shading::Wire => 2,
         };
         let eye = cam.eye();
@@ -596,8 +599,9 @@ impl Viewport {
                 }],
             );
             dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[f.set], &[]);
+            let raster = set.shading != Shading::Rendered;
             if let (Some(s), Some(ind)) = (&self.scene, &f.indirect) {
-                if ndraw > 0 {
+                if ndraw > 0 && raster {
                     dev.cmd_bind_vertex_buffers(cmd, 0, &[s.vbuf.buf], &[0]);
                     dev.cmd_bind_index_buffer(cmd, s.ibuf.buf, 0, vk::IndexType::UINT32);
                     let mut passes = Vec::new();
@@ -619,7 +623,7 @@ impl Viewport {
                     }
                 }
             }
-            if set.show_grid {
+            if set.show_grid && raster {
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_grid);
                 dev.cmd_draw(cmd, 3, 1, 0, 0);
             }

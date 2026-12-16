@@ -141,6 +141,10 @@ impl TileRenderer for CudaTracer {
     fn label(&self) -> String {
         self.label.clone()
     }
+
+    fn set_params(&mut self, p: &GpuParams) {
+        self.params = *p;
+    }
 }
 
 impl Drop for CudaTracer {

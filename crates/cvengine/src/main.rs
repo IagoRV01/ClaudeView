@@ -62,6 +62,9 @@ pub struct ViewArgs {
     /// Disable vsync
     #[arg(long)]
     pub no_vsync: bool,
+    /// GPUs for F12 and the live viewport render, e.g. "cuda:1" or "vulkan:0,cuda:1"
+    #[arg(long)]
+    pub render_devices: Option<String>,
 }
 
 #[derive(Args)]

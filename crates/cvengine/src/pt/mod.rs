@@ -4,6 +4,7 @@
 
 pub mod cuda;
 pub mod cuda_ffi;
+pub mod live;
 pub mod vulkan;
 
 use anyhow::{bail, Result};
@@ -211,6 +212,8 @@ pub struct TraceData {
     /// Light BVH over the local lights; traversed stochastically by power/distance.
     pub light_nodes: Vec<BvhNode>,
     pub light_power: Vec<f32>,
+    pub local_lights: u32,
+    pub sun_index: u32,
     pub params: GpuParams,
 }
 
@@ -355,7 +358,27 @@ impl TraceData {
             u32::MAX
         };
 
-        let w = &s.meta.world;
+        let mut td = TraceData {
+            mats: gpu_materials(s),
+            scene: scene.clone(),
+            tlas,
+            tlas_prims,
+            insts,
+            texs,
+            lights,
+            light_nodes,
+            light_power,
+            local_lights: local_count,
+            sun_index,
+            params: GpuParams::default(),
+        };
+        td.params = td.params_for(cfg);
+        td
+    }
+
+    /// Kernel parameters (camera, resolution, bounces...) for a render configuration.
+    pub fn params_for(&self, cfg: &RenderConfig) -> GpuParams {
+        let w = &self.scene.meta.world;
         let cam = &cfg.camera;
         let aspect = cfg.width as f32 / cfg.height as f32;
         let ortho_half_h = if cam.ortho_scale > 0.0 {
@@ -363,18 +386,17 @@ impl TraceData {
         } else {
             0.0
         };
-        let env_ok = w.env_texture >= 0 && (w.env_texture as usize) < texs.len();
-        let params = GpuParams {
+        let env_ok = w.env_texture >= 0 && (w.env_texture as usize) < self.texs.len();
+        GpuParams {
             cam_pos: [cam.pos.x, cam.pos.y, cam.pos.z, 0.0],
             cam_fwd: [cam.fwd.x, cam.fwd.y, cam.fwd.z, (cam.fov_y * 0.5).tan()],
             cam_right: [cam.right.x, cam.right.y, cam.right.z, aspect],
             cam_up: [cam.up.x, cam.up.y, cam.up.z, ortho_half_h],
             world: [w.color[0] * w.strength, w.color[1] * w.strength, w.color[2] * w.strength, cfg.clamp.max(0.01)],
-            size: [cfg.width, cfg.height, cfg.max_bounces, local_count],
-            misc: [if env_ok { w.env_texture as u32 } else { u32::MAX }, insts.len() as u32, sun_index, 0],
+            size: [cfg.width, cfg.height, cfg.max_bounces, self.local_lights],
+            misc: [if env_ok { w.env_texture as u32 } else { u32::MAX }, self.insts.len() as u32, self.sun_index, 0],
             env: [w.strength, w.env_rotation_z, 0.0, 0.0],
-        };
-        TraceData { mats: gpu_materials(s), scene, tlas, tlas_prims, insts, texs, lights, light_nodes, light_power, params }
+        }
     }
 }
 
@@ -442,6 +464,16 @@ pub trait TileRenderer {
     /// `reset`) and returns the accumulator (rgb sum + sample count per pixel).
     fn render_batch(&mut self, tile: [u32; 4], start: u32, count: u32, reset: bool) -> Result<&[[f32; 4]]>;
     fn label(&self) -> String;
+    /// Changes camera/resolution/bounces between batches (used by the live viewport render).
+    fn set_params(&mut self, p: &GpuParams);
+}
+
+/// Creates a tracer for one device (called on the worker thread that will use it).
+pub fn make_tracer(dev: DeviceSpec, data: &TraceData, tile: u32) -> Result<Box<dyn TileRenderer>> {
+    Ok(match dev.backend {
+        Backend::Vulkan => Box::new(vulkan::VkTracer::new(dev.gpu, data, tile)?),
+        Backend::Cuda => Box::new(cuda::CudaTracer::new(dev.gpu, data, tile)?),
+    })
 }
 
 pub fn worker_loop(shared: &Shared, r: &mut dyn TileRenderer) -> Result<()> {

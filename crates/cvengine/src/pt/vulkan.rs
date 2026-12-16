@@ -34,7 +34,8 @@ impl VkTracer {
         let s = &d.scene;
         let st = vk::BufferUsageFlags::STORAGE_BUFFER;
         let mut bufs = Vec::new();
-        let params = ctx.upload_buffer(bytemuck::bytes_of(&d.params), vk::BufferUsageFlags::UNIFORM_BUFFER, "pt params")?;
+        let mut params = ctx.create_buffer(128, vk::BufferUsageFlags::UNIFORM_BUFFER, MemoryLocation::CpuToGpu, "pt params")?;
+        params.mapped()[..128].copy_from_slice(bytemuck::bytes_of(&d.params));
         bufs.push(params);
         for (name, data) in [
             ("verts", nonempty(&s.vertices)),
@@ -171,6 +172,11 @@ impl TileRenderer for VkTracer {
 
     fn label(&self) -> String {
         self.label.clone()
+    }
+
+    fn set_params(&mut self, p: &super::GpuParams) {
+        // Safe: render_batch always waits for its fence, so the GPU is not reading it.
+        self.bufs[0].mapped()[..128].copy_from_slice(bytemuck::bytes_of(p));
     }
 }
 

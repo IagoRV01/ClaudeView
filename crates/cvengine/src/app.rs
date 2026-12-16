@@ -1,7 +1,7 @@
 //! Interactive viewer: winit window + Vulkan swapchain + egui UI (Blender-like).
 
 use crate::camera::OrbitCamera;
-use crate::pt::{self, Backend, DeviceSpec, RenderJob, ViewTransform};
+use crate::pt::{self, live::LiveRender, Backend, DeviceSpec, RenderJob, ViewTransform};
 use crate::viewport::{Shading, ViewSettings, Viewport, FRAMES};
 use crate::vk::{barrier, Ctx, GpuInfo};
 use crate::ViewArgs;
@@ -113,6 +113,10 @@ struct RenderUi {
     agx: bool,
     scene_camera: bool,
     exposure: f32,
+    live_samples: u32,
+    live_scale: u32,
+    live_move_scale: u32,
+    live_bounces: u32,
 }
 
 #[derive(Default)]
@@ -123,6 +127,9 @@ struct Input {
     cursor: (f64, f64),
     shift: bool,
     ctrl: bool,
+    alt: bool,
+    /// Alt + left mouse = orbit (for mice/trackpads without a middle button).
+    alt_lmb: bool,
     held: HashSet<KeyCode>,
     nav_active: bool,
 }
@@ -160,6 +167,13 @@ struct State {
     cuda_gpus: usize,
     rui: RenderUi,
     job: Option<RenderJob>,
+    live: Option<LiveRender>,
+    live_scene: usize,
+    live_tex: Option<egui::TextureHandle>,
+    live_ver: u64,
+    live_tick: Instant,
+    cam_key: Vec<f32>,
+    cam_moved: Instant,
     render_tex: Option<egui::TextureHandle>,
     render_ver: u64,
     render_tick: Instant,
@@ -265,10 +279,21 @@ impl State {
                 agx: true,
                 scene_camera: true,
                 exposure: 0.0,
+                live_samples: 512,
+                live_scale: 50,
+                live_move_scale: 25,
+                live_bounces: 4,
             },
             gpus,
             cuda_gpus,
             job: None,
+            live: None,
+            live_scene: 0,
+            live_tex: None,
+            live_ver: u64::MAX,
+            live_tick: Instant::now(),
+            cam_key: Vec::new(),
+            cam_moved: Instant::now(),
             render_tex: None,
             render_ver: u64::MAX,
             render_tick: Instant::now(),
@@ -311,6 +336,15 @@ impl State {
             st.actions.push(Action::Open(f.clone()));
             if args.scene_camera {
                 st.actions.push(Action::SceneCamera);
+            }
+        }
+        if let Some(d) = &args.render_devices {
+            let specs = pt::parse_devices(d, Backend::Cuda)?;
+            st.rui.dev_mode.iter_mut().for_each(|m| *m = 0);
+            for sp in specs {
+                if let Some(m) = st.rui.dev_mode.get_mut(sp.gpu) {
+                    *m = if sp.backend == Backend::Cuda { 2 } else { 1 };
+                }
             }
         }
         st.status = format!("GPU {}: {}", st.ctx.info.index, st.ctx.info.name);
@@ -425,6 +459,11 @@ impl State {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
         }
+        self.live = None;
+        if let Some(j) = self.job.take() {
+            j.cancel();
+            j.wait();
+        }
         self.egui_r = None;
         self.viewport.destroy(&self.ctx);
         unsafe {
@@ -451,9 +490,20 @@ impl State {
         self.central.contains(egui::pos2((p.0 / ppp) as f32, (p.1 / ppp) as f32))
     }
 
+    /// Is the pointer over UI (side panels, menus, floating windows) rather than the 3D view?
+    /// (egui's own is_pointer_over_egui() is also true over the central viewport panel.)
+    fn pointer_over_ui(&self) -> bool {
+        let ppp = self.egui_ctx.pixels_per_point();
+        let p = egui::pos2(self.input.cursor.0 as f32 / ppp, self.input.cursor.1 as f32 / ppp);
+        if !self.central.contains(p) {
+            return true;
+        }
+        self.egui_ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
+    }
+
     fn on_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
         let resp = self.egui_state.on_window_event(&self.window, &event);
-        let egui_ptr = self.egui_ctx.is_pointer_over_egui() && !self.input.nav_active;
+        let egui_ptr = self.pointer_over_ui() && !self.input.nav_active;
         let egui_kbd = self.egui_ctx.egui_wants_keyboard_input();
         match event {
             WindowEvent::CloseRequested => {
@@ -480,6 +530,14 @@ impl State {
             WindowEvent::ModifiersChanged(m) => {
                 self.input.shift = m.state().shift_key();
                 self.input.ctrl = m.state().control_key();
+                self.input.alt = m.state().alt_key();
+            }
+            WindowEvent::Focused(false) => {
+                self.input.held.clear();
+                self.input.mmb = false;
+                self.input.rmb = false;
+                self.input.alt_lmb = false;
+                self.input.nav_active = false;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
@@ -492,7 +550,13 @@ impl State {
                         self.input.rmb = pressed && (can_start || self.input.rmb);
                     }
                     MouseButton::Left => {
-                        if pressed && can_start {
+                        if pressed && can_start && self.input.alt {
+                            self.input.alt_lmb = true;
+                            self.input.mmb = true;
+                        } else if !pressed && self.input.alt_lmb {
+                            self.input.alt_lmb = false;
+                            self.input.mmb = false;
+                        } else if pressed && can_start {
                             self.input.lmb_press = Some(self.input.cursor);
                         } else if !pressed {
                             if let Some(p) = self.input.lmb_press.take() {
@@ -556,10 +620,6 @@ impl State {
 
     fn on_key(&mut self, code: KeyCode) {
         let ctrl = self.input.ctrl;
-        let flying = self.input.rmb;
-        if flying && matches!(code, KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD | KeyCode::KeyQ | KeyCode::KeyE) {
-            return;
-        }
         match code {
             KeyCode::Numpad1 | KeyCode::Digit1 => self.cam.set_axis_view(if ctrl { 90.0 } else { -90.0 }, 0.0),
             KeyCode::Numpad3 | KeyCode::Digit3 => self.cam.set_axis_view(if ctrl { 180.0 } else { 0.0 }, 0.0),
@@ -579,7 +639,8 @@ impl State {
             KeyCode::KeyZ => {
                 self.set.shading = match self.set.shading {
                     Shading::Solid => Shading::Material,
-                    Shading::Material => Shading::Wire,
+                    Shading::Material => Shading::Rendered,
+                    Shading::Rendered => Shading::Wire,
                     Shading::Wire => Shading::Solid,
                 }
             }
@@ -654,7 +715,11 @@ impl State {
         }
 
         // UI
+        if std::env::var_os("CV_AUTOTEST_MOVE").is_some() && self.autotest.map(|n| self.frames_drawn < n / 2).unwrap_or(false) && self.loader.is_none() {
+            self.cam.orbit(4.0, 0.0);
+        }
         self.update_render_texture();
+        self.update_live();
         let raw = self.egui_state.take_egui_input(&self.window);
         let ectx = self.egui_ctx.clone();
         let mut out = ectx.run_ui(raw, |ui| self.ui(ui));
@@ -818,27 +883,28 @@ impl State {
     }
 
     fn fly(&mut self, dt: f32) {
-        if !self.input.rmb {
+        if self.egui_ctx.egui_wants_keyboard_input() || self.input.ctrl {
             return;
         }
         let h = &self.input.held;
+        let any = |ks: &[KeyCode]| ks.iter().any(|k| h.contains(k));
         let mut v = Vec3::ZERO;
-        if h.contains(&KeyCode::KeyW) {
+        if any(&[KeyCode::KeyW, KeyCode::ArrowUp]) {
             v.y += 1.0;
         }
-        if h.contains(&KeyCode::KeyS) {
+        if any(&[KeyCode::KeyS, KeyCode::ArrowDown]) {
             v.y -= 1.0;
         }
-        if h.contains(&KeyCode::KeyD) {
+        if any(&[KeyCode::KeyD, KeyCode::ArrowRight]) {
             v.x += 1.0;
         }
-        if h.contains(&KeyCode::KeyA) {
+        if any(&[KeyCode::KeyA, KeyCode::ArrowLeft]) {
             v.x -= 1.0;
         }
-        if h.contains(&KeyCode::KeyE) {
+        if any(&[KeyCode::KeyE, KeyCode::PageUp, KeyCode::Space]) {
             v.z += 1.0;
         }
-        if h.contains(&KeyCode::KeyQ) {
+        if any(&[KeyCode::KeyQ, KeyCode::PageDown]) {
             v.z -= 1.0;
         }
         if v != Vec3::ZERO {
@@ -1043,17 +1109,7 @@ impl State {
             j.cancel();
             j.wait();
         }
-        let devices: Vec<DeviceSpec> = self
-            .rui
-            .dev_mode
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| match m {
-                1 => Some(DeviceSpec { backend: Backend::Vulkan, gpu: i }),
-                2 => Some(DeviceSpec { backend: Backend::Cuda, gpu: i }),
-                _ => None,
-            })
-            .collect();
+        let devices = self.selected_devices();
         if devices.is_empty() {
             self.status = "Selecciona al menos una GPU para renderizar".into();
             return Ok(());
@@ -1085,6 +1141,100 @@ impl State {
         self.render_ver = u64::MAX;
         self.show_render = true;
         Ok(())
+    }
+
+    fn selected_devices(&self) -> Vec<DeviceSpec> {
+        self.rui
+            .dev_mode
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match m {
+                1 => Some(DeviceSpec { backend: Backend::Vulkan, gpu: i }),
+                2 => Some(DeviceSpec { backend: Backend::Cuda, gpu: i }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drives the live path-traced viewport ("Rendered" shading).
+    fn update_live(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let active = self.set.shading == Shading::Rendered && self.scene.is_some();
+        if !active {
+            if let Some(l) = &self.live {
+                l.shared.pause.store(true, Relaxed);
+            }
+            return;
+        }
+        let scene = self.scene.clone().unwrap();
+        let devices = self.selected_devices();
+        if devices.is_empty() {
+            self.live = None;
+            return;
+        }
+        let rect = self.viewport_rect_px();
+        let aspect = rect[2] / rect[3].max(1.0);
+        let mut cfg = pt::RenderConfig {
+            width: 16,
+            height: 16,
+            spp: 1,
+            max_bounces: self.rui.live_bounces.max(1),
+            clamp: self.rui.clamp,
+            exposure: self.rui.exposure,
+            view: if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard },
+            devices: devices.clone(),
+            camera: {
+                let mut c = self.cam.desc(aspect);
+                c.fov_y = self.cam.fov_y;
+                c
+            },
+            tile: 128,
+        };
+        let scene_id = Arc::as_ptr(&scene) as usize;
+        if self.live.as_ref().map(|l| l.devices != devices || self.live_scene != scene_id).unwrap_or(true) {
+            self.live = None; // joins the old workers
+            self.live = Some(LiveRender::start(pt::TraceData::build(scene, &cfg), devices));
+            self.live_scene = scene_id;
+            self.live_tex = None;
+            self.live_ver = u64::MAX;
+        }
+        let live = self.live.as_ref().unwrap();
+        let f12_running = self.job.as_ref().map(|j| !j.progress.done()).unwrap_or(false);
+        live.shared.pause.store(f12_running, Relaxed);
+
+        // Lower resolution and fewer bounces while the camera moves (like Blender).
+        let eye = self.cam.eye();
+        let key = vec![eye.x, eye.y, eye.z, self.cam.target.x, self.cam.target.y, self.cam.target.z, self.cam.fov_y, self.cam.ortho as u8 as f32, rect[2], rect[3]];
+        if key != self.cam_key {
+            self.cam_key = key;
+            self.cam_moved = Instant::now();
+        }
+        let moving = self.cam_moved.elapsed().as_millis() < 250;
+        let scale = if moving { self.rui.live_move_scale } else { self.rui.live_scale } as f32 / 100.0;
+        cfg.width = ((rect[2] * scale) as u32).max(16);
+        cfg.height = ((rect[3] * scale) as u32).max(16);
+        if moving {
+            cfg.max_bounces = cfg.max_bounces.min(2);
+        }
+        let params = live.params_for(&cfg);
+        live.set_view(params, cfg.width, cfg.height, self.rui.live_samples.max(1));
+
+        // Upload the progressive image to an egui texture (throttled).
+        let ver = live.shared.version.load(Relaxed);
+        if ver != self.live_ver && self.live_tick.elapsed().as_millis() >= 30 {
+            let film = live.shared.film.lock().unwrap();
+            if film.w > 0 && (film.covered() || self.live_tex.is_none() || film.started.elapsed().as_millis() > 400) {
+                let px = pt::tonemap(&film.px, self.rui.exposure, if self.rui.agx { ViewTransform::AgX } else { ViewTransform::Standard });
+                let img = egui::ColorImage::from_rgba_unmultiplied([film.w as usize, film.h as usize], &px);
+                drop(film);
+                match &mut self.live_tex {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => self.live_tex = Some(self.egui_ctx.load_texture("live", img, egui::TextureOptions::LINEAR)),
+                }
+                self.live_ver = ver;
+                self.live_tick = Instant::now();
+            }
+        }
     }
 
     fn update_render_texture(&mut self) {
@@ -1134,14 +1284,16 @@ impl State {
                         ("Botón central", "Orbitar"),
                         ("Shift + botón central", "Desplazar (pan)"),
                         ("Ctrl + botón central / rueda", "Zoom"),
-                        ("Botón derecho + WASD/QE", "Vuelo (rueda = velocidad, Shift = rápido)"),
+                        ("WASD / flechas, Q/E", "Moverse por la escena (Shift = rápido)"),
+                        ("Botón derecho + arrastrar", "Mirar alrededor (rueda = velocidad de vuelo)"),
+                        ("Alt + clic izquierdo", "Orbitar (sin botón central)"),
                         ("Clic izquierdo", "Seleccionar objeto"),
                         ("Num1 / Num3 / Num7 (Ctrl = opuesto)", "Vista frontal / derecha / superior"),
                         ("Num5", "Perspectiva / ortográfica"),
                         ("Num0", "Cámara de la escena"),
                         ("Inicio", "Encuadrar todo"),
                         ("F / Num.", "Encuadrar selección"),
-                        ("Z / Shift+Z", "Cambiar sombreado / alambre superpuesto"),
+                        ("Z / Shift+Z", "Cambiar sombreado (incluye Render en tiempo real) / alambre"),
                         ("F12", "Renderizar imagen"),
                         ("T / N", "Mostrar outliner / propiedades"),
                         ("Ctrl+O", "Abrir escena (.cvscene o .blend)"),
@@ -1211,6 +1363,7 @@ impl State {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.toggle_value(&mut self.set.wire_overlay, "Alambre superpuesto");
                 ui.separator();
+                ui.selectable_value(&mut self.set.shading, Shading::Rendered, "Render (tiempo real)");
                 ui.selectable_value(&mut self.set.shading, Shading::Material, "Material");
                 ui.selectable_value(&mut self.set.shading, Shading::Solid, "Sólido");
                 ui.selectable_value(&mut self.set.shading, Shading::Wire, "Alambre");
@@ -1284,6 +1437,26 @@ impl State {
     fn properties(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::CollapsingHeader::new("🎬 Render (F12)").default_open(true).show(ui, |ui| self.render_props(ui));
+            egui::CollapsingHeader::new("⚡ Render en tiempo real (viewport)").default_open(true).show(ui, |ui| {
+                ui.label(egui::RichText::new("Modo 'Render (tiempo real)' o Z. Usa las GPUs elegidas arriba.").small().weak());
+                egui::Grid::new("live").num_columns(2).show(ui, |ui| {
+                    ui.label("Muestras máx.");
+                    ui.add(egui::DragValue::new(&mut self.rui.live_samples).range(1..=65536));
+                    ui.end_row();
+                    ui.label("Resolución %");
+                    ui.add(egui::Slider::new(&mut self.rui.live_scale, 10..=100));
+                    ui.end_row();
+                    ui.label("% al moverse");
+                    ui.add(egui::Slider::new(&mut self.rui.live_move_scale, 5..=100));
+                    ui.end_row();
+                    ui.label("Rebotes");
+                    ui.add(egui::DragValue::new(&mut self.rui.live_bounces).range(1..=32));
+                    ui.end_row();
+                });
+                if ui.button("Activar render en tiempo real").clicked() {
+                    self.set.shading = Shading::Rendered;
+                }
+            });
             egui::CollapsingHeader::new("🖥 Viewport").default_open(true).show(ui, |ui| {
                 ui.add(egui::Slider::new(&mut self.set.lod_error_px, 0.25..=16.0).logarithmic(true).text("Error LOD (px)"));
                 ui.add(egui::Slider::new(&mut self.set.cull_px, 0.0..=8.0).text("Descartar < px"));
@@ -1458,6 +1631,39 @@ impl State {
     fn viewport_overlay(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         let painter = ui.painter_at(rect);
+        if self.set.shading == Shading::Rendered {
+            if let Some(t) = &self.live_tex {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                painter.image(t.id(), rect, uv, egui::Color32::WHITE);
+            }
+            let info = match &self.live {
+                Some(l) => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let errs = l.shared.errors.lock().unwrap().clone();
+                    if !errs.is_empty() {
+                        format!("Error: {}", errs.join(" | "))
+                    } else if l.shared.ready.load(Relaxed) == 0 {
+                        "Preparando las GPUs para el render en tiempo real (subiendo la escena)...".to_string()
+                    } else if l.shared.pause.load(Relaxed) {
+                        "Render en tiempo real en pausa mientras se hace el render F12".to_string()
+                    } else {
+                        let f = l.shared.film.lock().unwrap();
+                        format!(
+                            "Render · {:.0} / {} muestras · {}x{} · {:.1}s · {}",
+                            f.avg_samples(),
+                            self.rui.live_samples,
+                            f.w,
+                            f.h,
+                            f.started.elapsed().as_secs_f32(),
+                            l.devices.iter().map(|d| format!("{} {}", d.backend.name(), d.gpu)).collect::<Vec<_>>().join(" + ")
+                        )
+                    }
+                }
+                None if self.scene.is_none() => String::new(),
+                None => "Selecciona al menos una GPU en Propiedades > Render".to_string(),
+            };
+            painter.text(rect.left_bottom() + egui::vec2(12.0, -12.0), egui::Align2::LEFT_BOTTOM, info, egui::FontId::proportional(13.0), egui::Color32::from_gray(235));
+        }
         let txt = egui::Color32::from_gray(220);
         let font = egui::FontId::proportional(13.0);
         let mode = if self.cam.ortho { "Ortográfica de usuario" } else { "Perspectiva de usuario" };

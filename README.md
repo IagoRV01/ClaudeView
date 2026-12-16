@@ -44,6 +44,15 @@ Formato binario propio pensado para cargar rápido escenas enormes:
 
 Medido en una RTX 5060 Ti con una escena real de **29,4 M de triángulos y 15.166 objetos**: unos 4–7 ms por frame (150–220 FPS) a 2400×1350, 0,7 s de subida a la GPU.
 
+### Render en tiempo real en el viewport (como Cycles en Blender)
+
+Con el modo de sombreado **Render (tiempo real)** (botón arriba a la derecha, o la tecla Z) el viewport se convierte en un path tracer progresivo: renderiza lo que estés mirando y se reinicia en cuanto mueves la cámara. Así puedes recorrer **todo el archivo ya renderizado**, no solo la vista de la cámara de la escena.
+
+- Usa las mismas GPUs y backends que el F12 (Vulkan y/o CUDA, varias GPUs a la vez) en hilos persistentes, de modo que la interfaz sigue a más de 150 FPS mientras se renderiza.
+- Mientras te mueves baja la resolución (25 %) y los rebotes. Al parar sube a la resolución elegida y acumula muestras hasta el máximo.
+- Ajustes en *Propiedades → Render en tiempo real*: muestras máximas, resolución, resolución al moverse y rebotes.
+- Se pausa solo mientras haces un render F12.
+
 ### Render final F12 (path tracer)
 
 - Path tracer con **BVH de dos niveles** (TLAS de instancias + BLAS por malla), materiales Principled aproximados (difuso + GGX metal/rugosidad), emisión, vidrio fino, **alpha-clip** (árboles y vallas), texturas y entorno HDRI.
@@ -77,6 +86,7 @@ Opciones: `--max-tex N` (tamaño máximo de textura, 2048 por defecto), `--chunk
 claudeview.exe escena.cvscene            # o arrastra el archivo a la ventana
 claudeview.exe escena.blend              # convierte automáticamente con blend2cv si hace falta
 claudeview.exe view escena.cvscene --gpu 1 --scene-camera
+claudeview.exe view escena.cvscene --shading rendered --render-devices cuda:0,cuda:1   # abre directamente en render en tiempo real
 ```
 
 Por defecto el viewport usa la GPU con más VRAM. Con `--gpu N` eliges otra (los índices coinciden con `nvidia-smi`).
@@ -86,12 +96,14 @@ Por defecto el viewport usa la GPU con más VRAM. Con `--gpu N` eliges otra (los
 | Botón central | Orbitar |
 | Shift + botón central | Desplazar (pan) |
 | Rueda / Ctrl + botón central | Zoom |
-| Botón derecho + WASD/QE | Vuelo (rueda = velocidad, Shift = rápido) |
+| **WASD / flechas**, Q/E (o Espacio/RePág/AvPág) | Moverse por la escena (Shift = rápido) |
+| Botón derecho + arrastrar | Mirar alrededor (rueda = velocidad de movimiento) |
+| Alt + clic izquierdo | Orbitar (ratones o touchpads sin botón central) |
 | Clic izquierdo | Seleccionar objeto |
 | Num1 / Num3 / Num7 (Ctrl = vista opuesta) | Vista frontal / derecha / superior (también con 1/3/7) |
 | Num5 · Num0 | Perspectiva/ortográfica · cámara de la escena |
 | Inicio · F | Encuadrar todo · encuadrar selección |
-| Z · Shift+Z | Cambiar sombreado · alambre superpuesto |
+| Z · Shift+Z | Cambiar sombreado (Sólido → Material → **Render en tiempo real** → Alambre) · alambre superpuesto |
 | **F12** | **Renderizar** (los dispositivos se eligen en Propiedades → Render) |
 | T · N · F1 | Outliner · propiedades · ayuda |
 
